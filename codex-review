@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# codex-review — tiered, surface-scaled multi-reviewer code review via Codex CLI.
+#
+#   codex-review [tier] [options]
+#
+#   Tiers:  light | med | high | xhigh | max      (default: med)
+#
+#   Each tier sets: model, reasoning effort, finder-angle set, verification
+#   votes, and findings cap. Reviewer count scales with the size of the diff
+#   (changed files + lines) within the tier's floor/ceiling; Codex itself
+#   spawns that many parallel reviewer subagents (multi_agent).
+#
+#   Options:
+#     --base BRANCH    diff against BRANCH (default: upstream, else main, else HEAD~1)
+#     --model MODEL    override the tier's default model
+#     --out FILE       write findings JSON to FILE (default: stdout)
+#     --dry-run        print the computed plan and prompt, don't call codex
+#
+#   Output: JSON on stdout — {tier, reviewers, findings:[{file,line,severity,
+#   summary, failure_scenario, verdict}]}. Codex transcript goes to stderr.
+set -euo pipefail
+
+TIER=med BASE="" MODEL="" OUT="" DRY=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    light|med|high|xhigh|max) TIER=$1 ;;
+    --base)  BASE=$2; shift ;;
+    --model) MODEL=$2; shift ;;
+    --out)   OUT=$2; shift ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "codex-review: unknown arg '$1' (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "codex-review: not a git repository" >&2; exit 2; }
+
+# ---- 1. Resolve the diff range (mirrors /code-review's fallback chain) -------
+if [[ -n $BASE ]]; then
+  RANGE="$BASE...HEAD"
+elif git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+  RANGE="@{upstream}...HEAD"
+elif git rev-parse --verify main >/dev/null 2>&1; then
+  RANGE="main...HEAD"
+elif git rev-parse --verify master >/dev/null 2>&1; then
+  RANGE="master...HEAD"
+else
+  RANGE="HEAD~1"
+fi
+
+DIRTY=0
+git diff --quiet HEAD 2>/dev/null || DIRTY=1
+UNTRACKED=$(git ls-files --others --exclude-standard)
+[[ -n $UNTRACKED ]] && DIRTY=1
+
+# ---- 2. Measure the code surface ---------------------------------------------
+# Surface units: one per changed file plus one per 80 changed lines.
+# Untracked files count in full (they are all-new lines).
+read -r FILES LINES <<<"$(
+  { git diff --numstat "$RANGE" 2>/dev/null; git diff --numstat HEAD 2>/dev/null; } |
+  awk '{f++; n+=$1+$2} END {print f+0, n+0}'
+)"
+if [[ -n $UNTRACKED ]]; then
+  read -r UF UL <<<"$(printf '%s\n' "$UNTRACKED" | xargs wc -l 2>/dev/null |
+    awk 'NF==2 && $2!="total" {f++; n+=$1} END {print f+0, n+0}')"
+  FILES=$((FILES + UF)); LINES=$((LINES + UL))
+fi
+UNITS=$(( FILES + LINES / 80 ))
+if [[ $FILES -eq 0 ]]; then
+  echo "codex-review: empty diff for range $RANGE (and no uncommitted changes)" >&2
+  exit 1
+fi
+
+# ---- 3. Tier table -------------------------------------------------------------
+#              model          effort  floor ceil votes cap angles
+case $TIER in
+  light) DM=gpt-5.6-terra; EFFORT=low;    RMIN=1;  RMAX=1;  VOTES=0; CAP=5;  ANGLES="A" ;;
+  med)   DM=gpt-5.6-terra; EFFORT=medium; RMIN=2;  RMAX=4;  VOTES=0; CAP=7;  ANGLES="A B C" ;;
+  high)  DM=gpt-5.6-sol;   EFFORT=high;   RMIN=6;  RMAX=10; VOTES=1; CAP=10; ANGLES="A B C D E F G H" ;;
+  xhigh) DM=gpt-5.6-sol;   EFFORT=high;   RMIN=8;  RMAX=14; VOTES=2; CAP=14; ANGLES="A B C D E F G H" ;;
+  max)   DM=gpt-5.6-sol;   EFFORT=high;   RMIN=10; RMAX=20; VOTES=3; CAP=20; ANGLES="A B C D E F G H" ;;
+esac
+MODEL=${MODEL:-$DM}
+
+# Reviewers: tier floor + one per 3 surface units, clamped to tier ceiling.
+R=$(( RMIN + UNITS / 3 )); (( R > RMAX )) && R=$RMAX
+
+case $VOTES in
+  0) VERIFY="Verification: none. Each reviewer double-checks its own candidates against the actual file contents before returning them; drop anything you cannot anchor to a real line." ;;
+  1) VERIFY="Verification: after dedup, spawn ONE verifier subagent per candidate (recall-biased). Verdicts: CONFIRMED / PLAUSIBLE / REFUTED. PLAUSIBLE by default — realistic-but-unproven states (races, rare paths, falsy-zero, boundary off-by-one) stay. REFUTE only when constructible from the code: quote the line, invariant, or in-diff guard that kills it. Keep CONFIRMED and PLAUSIBLE." ;;
+  *) VERIFY="Verification: after dedup, spawn $VOTES independent verifier subagents per candidate, each prompted to REFUTE it from a different lens (correctness, reachability, blast radius). A candidate survives only if fewer than half refute it. Mark survivors CONFIRMED when a verifier proved the failure path, else PLAUSIBLE." ;;
+esac
+
+LOOP=""
+[[ $TIER == max ]] && LOOP="After merging, run ONE more full finder round with fresh reviewer subagents told what was already found and asked only for NEW findings; stop when a round adds nothing that survives verification."
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX"); trap 'rm -rf "$TMP"' EXIT
+cat >"$TMP/prompt.md" <<EOF
+$TIER effort → $R reviewers × angles [$ANGLES] → ${VOTES}-vote verify → ≤$CAP findings
+
+You are orchestrating a code review. Review scope: the unified diff from
+\`git diff $RANGE\`$( [[ $DIRTY -eq 1 ]] && echo " PLUS uncommitted work: \`git diff HEAD\` and any
+untracked files from \`git status --porcelain\` (read those files directly)" ). Run those commands to get the diff. Treat that diff as
+the review scope; the enclosing functions of each hunk are also in scope.
+
+## Delegate — this is mandatory
+Spawn exactly $R reviewer subagents IN PARALLEL. Assign angles in the listed
+priority order, one per reviewer. If reviewers outnumber angles, shard the
+diff by file into groups and give extra reviewers the correctness angles
+(A, B, C) on separate shards. If angles outnumber reviewers, give each
+reviewer adjacent angles. Each reviewer returns up to 6 candidates, each with
+file, line, a one-line summary, and a concrete failure_scenario.
+If a spawn fails on the agent thread limit, wait for running reviewers to
+finish and run the remainder in waves; if you truly cannot spawn subagents
+at all, run each angle yourself sequentially.
+
+## Finder angles
+A. Line-by-line diff scan — read every hunk plus its enclosing function; for
+   each line ask what input, state, timing, or platform makes it wrong
+   (inverted conditions, off-by-one, null deref, missing await, falsy-zero,
+   copy-paste wrong variable, swallowed errors, unescaped regex).
+B. Removed-behavior audit — for every deleted/replaced line, name the
+   invariant it enforced and find where the new code re-establishes it; if
+   nowhere, that's a candidate.
+C. Cross-file tracer — for each changed function, grep its callers and
+   callees; flag call sites broken by new preconditions, changed return
+   shapes, new exceptions, or ordering dependencies.
+D. Reuse — new code re-implementing an existing helper; name the helper.
+E. Simplification — redundant/derivable state, near-duplicate copy-paste,
+   dead code; name the simpler form.
+F. Efficiency — repeated I/O or computation, sequential independent ops,
+   blocking work on hot paths; name the cheaper alternative.
+G. Altitude — special-cases patched onto shared infrastructure where the
+   underlying mechanism should generalize.
+H. Conventions — read AGENTS.md / CLAUDE.md files governing the changed
+   paths; flag only violations where you can quote the exact rule broken.
+
+Correctness (A-C) outranks quality (D-H) when the cap forces cuts.
+
+## Verify
+Dedup near-duplicates (same defect, same location → keep one). $VERIFY
+$LOOP
+
+## Report
+Final response: ONLY the JSON object matching the output schema — findings
+ranked most-severe first, at most $CAP, empty array if nothing survives.
+severity: one of critical|major|minor. verdict: CONFIRMED|PLAUSIBLE.
+EOF
+
+# ---- 4. Plan banner ------------------------------------------------------------
+echo "codex-review: tier=$TIER model=$MODEL effort=$EFFORT range=$RANGE dirty=$DIRTY" >&2
+echo "codex-review: surface: $FILES files, $LINES lines → $UNITS units → $R reviewers, ${VOTES}-vote verify, cap $CAP" >&2
+if [[ $DRY -eq 1 ]]; then cat "$TMP/prompt.md"; exit 0; fi
+
+# ---- 5. Run --------------------------------------------------------------------
+cat >"$TMP/schema.json" <<EOF
+{
+  "type": "object",
+  "properties": {
+    "tier": {"type": "string"},
+    "reviewers_used": {"type": "integer"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string"},
+          "line": {"type": "integer"},
+          "severity": {"type": "string", "enum": ["critical", "major", "minor"]},
+          "summary": {"type": "string"},
+          "failure_scenario": {"type": "string"},
+          "verdict": {"type": "string", "enum": ["CONFIRMED", "PLAUSIBLE"]}
+        },
+        "required": ["file", "line", "severity", "summary", "failure_scenario", "verdict"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["tier", "reviewers_used", "findings"],
+  "additionalProperties": false
+}
+EOF
+
+# Thread cap: root + reviewers + a verifier wave (completed threads can keep
+# counting against the limit, so leave headroom).
+codex exec \
+  --sandbox read-only \
+  -m "$MODEL" \
+  -c model_reasoning_effort="$EFFORT" \
+  -c agents.max_threads=$(( R * 2 + 4 )) \
+  --output-schema "$TMP/schema.json" \
+  -o "$TMP/findings.json" \
+  --color never \
+  - <"$TMP/prompt.md" >&2
+
+if [[ -n $OUT ]]; then cp "$TMP/findings.json" "$OUT"; echo "codex-review: findings → $OUT" >&2
+else cat "$TMP/findings.json"; echo >&2
+fi
