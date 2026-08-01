@@ -1,0 +1,16 @@
+{
+  "name": "codex-review",
+  "metadata": {
+    "description": "Cross-model code review for git diffs via the OpenAI Codex CLI"
+  },
+  "owner": {
+    "name": "Chad Dubiel"
+  },
+  "plugins": [
+    {
+      "name": "codex-review",
+      "description": "Tiered, surface-scaled multi-reviewer code review of a git diff. Five effort tiers size a fleet of parallel Codex reviewer subagents to the change, assign eight finder angles, verify candidates adversarially, and return ranked JSON findings.",
+      "source": "./"
+    }
+  ]
+}

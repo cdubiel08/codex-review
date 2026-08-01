@@ -53,6 +53,36 @@ curl -fsSL https://raw.githubusercontent.com/cdubiel08/codex-review/main/codex-r
 
 Or clone and symlink. macOS's stock bash 3.2 is supported.
 
+## Use as a Claude Code plugin
+
+This repo is also a [Claude Code](https://claude.com/claude-code) plugin — the
+same script, wrapped in a skill that knows how to pick a tier, run the review,
+and report findings.
+
+```sh
+/plugin marketplace add cdubiel08/codex-review
+/plugin install codex-review@codex-review
+```
+
+Then either invoke it explicitly or just ask:
+
+```
+/codex-review high --base main
+"give me a codex second opinion on this branch before I push"
+```
+
+The plugin ships:
+
+- **`codex-review` skill** — tier selection, preflight checks, invocation, and
+  reporting rules, with `references/tiers.md` (sizing math, finder angles,
+  verification semantics, cost) and `references/troubleshooting.md` loaded on
+  demand.
+- **`/codex-review` command** — explicit entry point; passes arguments straight
+  through to the script.
+
+Adds ~250 tokens to a session until the skill fires. The plugin runs the bundled
+script, so a standalone install on `PATH` is not required.
+
 ## Usage
 
 ```sh

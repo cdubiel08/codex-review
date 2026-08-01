@@ -1,0 +1,12 @@
+{
+  "name": "codex-review",
+  "version": "0.1.0",
+  "description": "Tiered, surface-scaled multi-reviewer code review of a git diff, run through the OpenAI Codex CLI.",
+  "author": {
+    "name": "Chad Dubiel"
+  },
+  "homepage": "https://github.com/cdubiel08/codex-review",
+  "repository": "https://github.com/cdubiel08/codex-review",
+  "license": "MIT",
+  "keywords": ["code-review", "codex", "git", "diff", "multi-agent"]
+}
