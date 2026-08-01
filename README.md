@@ -60,9 +60,13 @@ same script, wrapped in a skill that knows how to pick a tier, run the review,
 and report findings.
 
 ```sh
-/plugin marketplace add cdubiel08/codex-review
+/plugin marketplace add https://github.com/cdubiel08/codex-review.git
 /plugin install codex-review@codex-review
 ```
+
+The `owner/repo` shorthand (`/plugin marketplace add cdubiel08/codex-review`)
+also works, but clones over SSH — use the HTTPS URL above unless GitHub SSH keys
+are configured.
 
 Then either invoke it explicitly or just ask:
 
